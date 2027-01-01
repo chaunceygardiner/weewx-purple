@@ -145,4 +145,4 @@ on other platforms it serves as a specification of the steps needed.
 ## Licensing
 
 weewx-purple is licensed under the GNU Public License v3.
-Copyright (C) 2020-2026 by John A Kline (john@johnkline.com).
+Copyright (C) 2020-2027 by John A Kline (john@johnkline.com).

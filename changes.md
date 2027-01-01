@@ -1,5 +1,19 @@
 # weewx-purple change history
 
+## 7.3.1 01/01/2027
+- The all-time minimum, maximum and average of `pm2_5_aqi` and
+  `pm2_5_aqi_color` (`$alltime.pm2_5_aqi.max`) now agree with those of
+  `pm2_5`.  They were taken from the archive records, while WeeWX takes
+  `pm2_5`'s from the daily summaries, which also hold the highs and lows
+  between records.  An all-time maximum AQI could therefore be far below the
+  AQI of the all-time maximum PM2.5 shown beside it.  Days, weeks, months and
+  years already agreed.  Expect the all-time maximum AQI to go up.
+- The first and last points of a graph of daily or longer AQI aggregates now
+  agree with `pm2_5`'s for the same reason.
+- A database that keeps no daily summary for `pm2_5` no longer raises an
+  error when a day, week, month or year of `pm2_5_aqi` is asked for; the
+  archive records answer.
+
 ## 7.3 11/01/2026
 - The sample report ships in Danish, Italian, Norwegian (Bokmål) and
   Swedish, as well as German, French, Dutch and Spanish: set `lang = da`,

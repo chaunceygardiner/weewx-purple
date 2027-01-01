@@ -175,10 +175,14 @@ class FakeResponse:
 
 class FakeDBManager:
     """Just enough of weewx.manager.Manager for the AQI xtype: a table name
-    plus getSql/genSql running against a real SQLite connection."""
+    plus getSql/genSql running against a real SQLite connection, and the
+    attributes that say whether the daily summaries can be used."""
     def __init__(self, conn, table_name='archive'):
         self.conn = conn
         self.table_name = table_name
+        self.daykeys = {'pm2_5'}
+        self.first_timestamp = None
+        self.last_timestamp = None
     def getSql(self, sql, sqlargs=()):
         return self.conn.execute(sql, sqlargs).fetchone()
     def genSql(self, sql, sqlargs=()):
@@ -1786,8 +1790,9 @@ class TestGetSeries(unittest.TestCase):
             AQI.get_series('outTemp', span, None, week_start=6)
         with mock.patch('weewx.xtypes.ArchiveTable.get_series') as archive_series:
             AQI.get_series('pm2_5_aqi', span, 'db', 'avg', 3600, week_start=6)
+        # pm2_5_archive_only: an hour is shorter than a day.
         archive_series.assert_called_once_with('pm2_5_aqi', span, 'db', 'avg', 3600,
-                                               week_start=6)
+                                               week_start=6, pm2_5_archive_only=True)
 
     def setUp(self):
         self.conn = sqlite3.connect(':memory:')
@@ -2015,6 +2020,119 @@ class TestGetAggregate(unittest.TestCase):
         # Average of the archive rows within the span, (9.0 + 35.4) / 2 = 22.2;
         # the daily summaries (which would give 10.0) must not be consulted.
         self.assertEqual(vt.value, AQI.compute_pm2_5_aqi(22.2))
+
+
+class TestAggregateAgreesWithPm2_5(unittest.TestCase):
+    """The AQI's min, max and avg are those of the pm2_5 WeeWX reports for the
+    same span.  Runs on WeeWX's own manager and its own pm2_5 aggregation, so
+    the two cannot drift: three days of records from 19:00 on the first to
+    15:00 on the last, with each day's summary holding a loop low and high
+    that no archive record reaches."""
+
+    SCHEMA = {
+        'table': [('dateTime', 'INTEGER NOT NULL UNIQUE PRIMARY KEY'),
+                  ('usUnits', 'INTEGER NOT NULL'),
+                  ('interval', 'INTEGER NOT NULL'),
+                  ('pm2_5', 'REAL')],
+        'day_summaries': [('pm2_5', 'SCALAR')],
+    }
+
+    def setUp(self):
+        def at(day, hour):
+            return int(time.mktime((2026, 1, day, hour, 0, 0, 0, 0, -1)))
+        self.at = at
+        self.first, self.last = at(5, 19), at(7, 15)
+        self.manager = weewx.manager.DaySummaryManager.open_with_create(
+            {'database_name': ':memory:', 'driver': 'weedb.sqlite'},
+            schema=self.SCHEMA)
+        self.addCleanup(self.manager.close)
+        self.manager.addRecord([
+            {'dateTime': ts, 'usUnits': weewx.US, 'interval': 60, 'pm2_5': pm}
+            for ts, pm in ((self.first, 20.0), (at(5, 22), 30.0),
+                           (at(6, 12), 40.0), (self.last, 24.0))])
+        # The extremes are on the first day, whose summary row is stamped
+        # before the span starts, and on the last, which has not ended.
+        for day, low, high, wsum in ((5, 12.0, 700.0, 100000.0),
+                                     (6, 14.0, 90.0, 150000.0),
+                                     (7, 3.0, 60.0, 90000.0)):
+            self.manager.getSql(
+                'UPDATE archive_day_pm2_5 SET min=?, max=?, wsum=? WHERE dateTime=?',
+                (low, high, wsum, at(day, 0)))
+
+    def assert_agrees(self, start, stop):
+        """The values agree with WeeWX's pm2_5; returns them by aggregate."""
+        span = weeutil.weeutil.TimeSpan(start, stop)
+        found = {}
+        for agg in ('min', 'max', 'avg'):
+            pm = weewx.xtypes.get_aggregate('pm2_5', span, agg, self.manager).value
+            aqi = AQI.compute_pm2_5_aqi(pm)
+            for obs_type, expected in (('pm2_5_aqi', aqi),
+                                       ('pm2_5_aqi_color', AQI.compute_pm2_5_aqi_color(aqi))):
+                with self.subTest(obs_type=obs_type, aggregate=agg):
+                    self.assertEqual(
+                        AQI.get_aggregate(obs_type, span, agg, self.manager).value, expected)
+            found[agg] = pm
+        return found
+
+    def test_all_time(self):
+        """$alltime: first archive record to last, neither at midnight."""
+        found = self.assert_agrees(self.first, self.last)
+        self.assertEqual((found['min'], found['max']), (3.0, 700.0))
+
+    def test_one_end_of_the_database_and_a_midnight(self):
+        self.assertEqual(self.assert_agrees(self.first, self.at(7, 0))['max'], 700.0)
+        self.assertEqual(self.assert_agrees(self.at(6, 0), self.last)['min'], 3.0)
+
+    def test_other_spans_use_the_archive_table(self):
+        """One end at the database's end does not make up for the other being
+        mid-day, and a window inside the data uses neither."""
+        for start, stop, high in ((self.at(5, 20), self.last, 40.0),
+                                  (self.first, self.at(6, 13), 40.0),
+                                  (self.at(5, 20), self.at(6, 20), 40.0)):
+            with self.subTest(start=start, stop=stop):
+                self.assertEqual(self.assert_agrees(start, stop)['max'], high)
+
+    def test_points_shorter_than_a_day_use_the_archive_table(self):
+        """A graph's hourly point can run from midnight to the last record, or
+        from the first record to midnight.  Neither may take the day's
+        summary: its peak would show as a spike no archive record supports.
+        Daily points do take it, the first and last days' included, though
+        the last is cut short at the last record."""
+        at = self.at
+        self.manager.addRecord([
+            {'dateTime': ts, 'usUnits': weewx.US, 'interval': 60, 'pm2_5': pm}
+            for ts, pm in ((at(8, 0), 21.0), (at(8, 1), 22.0))])
+        self.manager.getSql('UPDATE archive_day_pm2_5 SET max=600 WHERE dateTime=?', (at(8, 0),))
+
+        def series(start, stop, interval):
+            return AQI.get_series('pm2_5_aqi', weeutil.weeutil.TimeSpan(start, stop),
+                                  self.manager, 'max', interval)[2].value
+
+        aqi = AQI.compute_pm2_5_aqi
+        # get_series reaches this xtype only through weewx.xtypes' own chain.
+        with mock.patch.object(weewx.xtypes, 'xtypes', [AQI()] + weewx.xtypes.xtypes):
+            for interval in (3600, '1h', 'hour'):
+                with self.subTest('ends at the last record', interval=interval):
+                    self.assertEqual(series(at(7, 23), at(8, 1), interval), [aqi(21.0), aqi(22.0)])
+            with self.subTest('starts at the first record'):
+                self.assertEqual(series(self.first, at(6, 0), 5 * 3600), [aqi(30.0)])
+            with self.subTest('daily'):
+                self.assertEqual(series(at(5, 0), at(8, 1), 86400),
+                                 [aqi(700.0), aqi(90.0), aqi(60.0), aqi(600.0)])
+
+    def test_no_daily_summary_for_pm2_5(self):
+        """A database without a pm2_5 summary -- a plain Manager, or a pm2_5
+        column added with no summary behind it -- is read from the archive
+        table, all-time and whole days alike."""
+        self.manager.getSql('DROP TABLE archive_day_pm2_5')
+        for daykeys in (set(), None):
+            self.manager.daykeys = daykeys
+            for start, stop in ((self.first, self.last), (self.at(5, 0), self.at(8, 0))):
+                with self.subTest(daykeys=daykeys, start=start):
+                    self.assertEqual(
+                        AQI.get_aggregate('pm2_5_aqi', weeutil.weeutil.TimeSpan(start, stop),
+                                          'max', self.manager).value,
+                        AQI.compute_pm2_5_aqi(40.0))
 
 
 class TestInstallerConfig(unittest.TestCase):

@@ -1,4 +1,4 @@
-# Copyright 2020-2024 by John A Kline <john@johnkline.com>
+# Copyright 2020-2027 by John A Kline <john@johnkline.com>
 #
 # This program is free software; you can redistribute it and/or
 # modify it under the terms of the GNU General Public License
@@ -43,7 +43,7 @@ import weewx
 
 log = logging.getLogger(__name__)
 
-WEEWX_PURPLE_VERSION = "7.3"
+WEEWX_PURPLE_VERSION = "7.3.1"
 
 if sys.version_info[0] < 3 or (sys.version_info[0] == 3 and sys.version_info[1] < 7):
     raise weewx.UnsupportedFeature(
@@ -1083,7 +1083,16 @@ class AQI(weewx.xtypes.XType):
 
         # Is aggregation requested?
         if aggregate_type:
-            # Yes. Just use the regular series function.
+            # Yes. Just use the regular series function, which calls
+            # get_aggregate for each point.  WeeWX (since 5.6) takes pm2_5's
+            # points from the archive table when they are shorter than a day,
+            # so these must be too.  Left to its timespan alone, a point from midnight
+            # to the last record (or from the first record to midnight) would
+            # get the whole day's summary, peaks between records included,
+            # and stand out as a spike.
+            if (aggregate_interval is not None
+                    and weeutil.weeutil.nominal_spans(aggregate_interval) < 24 * 3600):
+                option_dict['pm2_5_archive_only'] = True
             return weewx.xtypes.ArchiveTable.get_series(obs_type, timespan, db_manager, aggregate_type,
                                            aggregate_interval, **option_dict)
         else:
@@ -1121,9 +1130,35 @@ class AQI(weewx.xtypes.XType):
                 ValueTuple(data_vec, unit, unit_group))
 
     @staticmethod
+    def can_use_day_summaries(timespan, db_manager) -> bool:
+        """Whether pm2_5's daily summaries answer for exactly this timespan.
+        The same test WeeWX applies to pm2_5 itself (DailySummaries in
+        weewx/xtypes.py), so that an AQI and the pm2_5 beside it come from
+        the same table.
+
+        Each end must be a local midnight, or the matching end of the
+        database: $alltime starts at the first archive record and stops at
+        the report's time, normally the last record.  No record lies
+        outside those two on their days, so the first and last days'
+        summaries belong wholly to the span.  A span whose length merely
+        happens to be a multiple of 24 hours (e.g., a trailing 24-hour
+        window) must use the regular archive table.
+
+        A database that keeps no daily summary for pm2_5 must use the
+        archive table too."""
+        if 'pm2_5' not in (getattr(db_manager, 'daykeys', None) or ()):
+            return False
+        return (timespan.start != timespan.stop
+                and (weeutil.weeutil.isStartOfDay(timespan.start)
+                     or timespan.start == db_manager.first_timestamp)
+                and (weeutil.weeutil.isStartOfDay(timespan.stop)
+                     or timespan.stop == db_manager.last_timestamp))
+
+    @staticmethod
     def get_aggregate(obs_type, timespan, aggregate_type, db_manager, **option_dict):
-        """Returns an aggregation of pm2_5_aqi over a timespan by using the main archive
-        table.
+        """Returns an aggregation of pm2_5_aqi over a timespan by using the daily
+        summaries where they cover it (can_use_day_summaries), else the main
+        archive table.
 
         obs_type: Must be 'pm2_5_aqi' or 'pm2_5_aqi_color'.
 
@@ -1138,7 +1173,8 @@ class AQI(weewx.xtypes.XType):
 
         db_manager: An instance of weewx.manager.Manager or subclass.
 
-        option_dict: Not used in this version.
+        option_dict: pm2_5_archive_only, set by get_series, keeps to the archive
+        table whatever the timespan.  The rest are not used.
 
         returns: A ValueTuple containing the result.
         """
@@ -1163,16 +1199,14 @@ class AQI(weewx.xtypes.XType):
             'pm2_5_summary_suffix': '_day_pm2_5'
         }
 
-        # The daily summary table can only be used if the timespan covers
-        # whole archive days: both endpoints on local midnight.  A span
-        # whose length merely happens to be a multiple of 24 hours (e.g.,
-        # a trailing 24-hour window) must use the regular archive table.
-        on_day_boundary = (timespan.start != timespan.stop
-                           and weeutil.weeutil.isStartOfDay(timespan.start)
-                           and weeutil.weeutil.isStartOfDay(timespan.stop))
+        on_day_boundary = (not option_dict.get('pm2_5_archive_only', False)
+                           and AQI.can_use_day_summaries(timespan, db_manager))
         log.debug('day_boundary start: %r stop: %r on_day_boundary: %s' % (
             timespan.start, timespan.stop, on_day_boundary))
         if aggregate_type in list(AQI.day_boundary_avg_min_max_sql_dict.keys()) and on_day_boundary:
+            # A summary row is stamped with its day's midnight, which is
+            # before a start at the first archive record.
+            interpolation_dict['start'] = weeutil.weeutil.startOfDay(timespan.start)
             select_stmt = AQI.day_boundary_avg_min_max_sql_dict[aggregate_type] % interpolation_dict
             select_usunits_stmt = AQI.day_boundary_avg_min_max_sql_dict['usUnits'] % interpolation_dict
             need_usUnits = True
