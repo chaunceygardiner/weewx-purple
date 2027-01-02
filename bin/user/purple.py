@@ -43,7 +43,7 @@ import weewx
 
 log = logging.getLogger(__name__)
 
-WEEWX_PURPLE_VERSION = "7.3.1"
+WEEWX_PURPLE_VERSION = "7.3.2"
 
 if sys.version_info[0] < 3 or (sys.version_info[0] == 3 and sys.version_info[1] < 7):
     raise weewx.UnsupportedFeature(
@@ -565,6 +565,12 @@ class Purple(StdService):
         super(Purple, self).__init__(engine, config_dict)
         log.info("Service version is %s." % WEEWX_PURPLE_VERSION)
 
+        # Set by shutDown() to end the poller.  Made before anything here
+        # can return early, so shutDown() always has it.  One per service: after
+        # some errors weewxd builds a new engine, and so a new Purple, without
+        # restarting, and the old one's stop must not reach the new one.
+        self.stop_polling = threading.Event()
+
         self.engine = engine
         self.config_dict = config_dict.get('Purple', {})
         # When the readings went stale, or None while they are fresh.
@@ -640,7 +646,7 @@ class Purple(StdService):
                 self.cfg.concentrations = get_concentrations(self.cfg)
 
             # Start a thread to query proxies and make aqi available to loopdata
-            dp: DevicePoller = DevicePoller(self.cfg)
+            dp: DevicePoller = DevicePoller(self.cfg, self.stop_polling)
             t: threading.Thread = threading.Thread(target=dp.poll_device, name='Purple', daemon=True)
             t.start()
 
@@ -653,6 +659,17 @@ class Purple(StdService):
             # messages, nothing.
             if any(source.enable and source.is_proxy for source in self.cfg.sources):
                 self.bind(weewx.NEW_ARCHIVE_RECORD, self.new_archive_record)
+
+    def shutDown(self):
+        """Called by the engine as it shuts down, which is not always weewxd
+        stopping: after a recoverable error weewxd builds a new engine in the
+        same process.  A poller left running then polls beside its
+        replacement, one more for every restart.
+
+        Does not wait for the poller: a poll in hand finishes, touching nothing
+        but this service's own cfg, and no other follows it."""
+        self.stop_polling.set()
+        log.info('Asked the poller to stop.')
 
     def new_loop_packet(self, event):
         log.debug('new_loop_packet(%s)' % event)
@@ -834,12 +851,15 @@ class Purple(StdService):
         return sources
 
 class DevicePoller:
-    def __init__(self, cfg: Configuration):
-        self.cfg = cfg
+    def __init__(self, cfg: Configuration, stop: threading.Event):
+        self.cfg  = cfg
+        self.stop = stop
 
     def poll_device(self) -> None:
+        """Poll until self.stop is set.  The pause between polls is a wait on
+        it, never a time.sleep, so a stop ends the thread at once."""
         log.debug('poll_device: start')
-        while True:
+        while not self.stop.is_set():
             try:
                 log.debug('poll_device: calling get_concentrations.')
                 concentrations = get_concentrations(self.cfg)
@@ -852,7 +872,8 @@ class DevicePoller:
                 with self.cfg.lock:
                     self.cfg.concentrations = concentrations
             log.debug('poll_device: Sleeping for %d seconds.' % self.cfg.poll_secs)
-            time.sleep(self.cfg.poll_secs)
+            if self.stop.wait(self.cfg.poll_secs):
+                return
 
 def past_spans(day, report_time, count, seconds):
     """The last `count` spans of exactly `seconds` each, oldest first, the

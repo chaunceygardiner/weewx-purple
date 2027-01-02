@@ -1473,6 +1473,105 @@ class TestNewArchiveRecord(unittest.TestCase):
         fetch = self.fire(record, self.proxy_records)
         fetch.assert_not_called()
 
+class StopPolling(BaseException):
+    """Ends a poller's loop from outside.  A BaseException, so the loop's own
+    `except Exception` cannot swallow it."""
+
+class StopAt:
+    """Stands in for the Event a poller waits on: records every wait, without
+    waiting, and answers the nth as though the service had been shut down.
+
+    is_set() stays False, so only the wait's answer can end the loop, and a
+    poller that goes on to wait again is stopped by StopPolling: the test
+    fails instead of hanging."""
+    def __init__(self, n):
+        self.n = n
+        self.waits = []
+
+    def is_set(self):
+        return False
+
+    def wait(self, secs):
+        self.waits.append(secs)
+        if len(self.waits) > self.n:
+            raise StopPolling('waited again after being told to stop')
+        return len(self.waits) == self.n
+
+def no_sleeping(secs):
+    """In place of time.sleep: a poller pausing there cannot be stopped."""
+    raise StopPolling('time.sleep(%s) in a poller' % secs)
+
+class TestPollerStops(unittest.TestCase):
+    """After a recoverable error weewxd shuts the engine down and builds a new
+    one in the same process.  The old poller used to run on beside the new,
+    one more for every restart."""
+
+    CONFIG: Dict[str, Any] = {
+        'Purple': {'Sensor1': {'enable': True, 'hostname': 'sensor1'}},
+        'StdArchive': {'archive_interval': 300},
+    }
+
+    def setUp(self):
+        xtypes = list(weewx.xtypes.xtypes)
+        accum_maps = list(weewx.accum.accum_dict.maps)
+        def restore():
+            weewx.xtypes.xtypes[:] = xtypes
+            weewx.accum.accum_dict.maps[:] = accum_maps
+        self.addCleanup(restore)
+
+    @staticmethod
+    def make_engine():
+        engine = mock.Mock()
+        engine.console.archive_interval = 300
+        return engine
+
+    def test_stops_at_the_wait_between_polls(self):
+        def explode(cfg):
+            raise RuntimeError('boom')
+        for name, get in (('a good poll', lambda cfg: None), ('a poll that raises', explode)):
+            for n in (1, 2):
+                with self.subTest(after=name, n=n), \
+                        mock.patch('user.purple.get_concentrations', side_effect=get) as polled, \
+                        mock.patch.object(user.purple.time, 'sleep', no_sleeping):
+                    stop = StopAt(n)
+                    user.purple.DevicePoller(make_cfg(poll_secs=15), stop).poll_device()
+                    self.assertEqual(stop.waits, [15] * n)
+                    self.assertEqual(polled.call_count, n)
+
+    def test_a_stop_during_a_poll_is_the_last_poll(self):
+        """A real Event, set while the request is out."""
+        stop = threading.Event()
+        polls = []
+        def get(cfg):
+            polls.append(cfg)
+            if len(polls) > 1:
+                raise StopPolling('polled again after the stop')
+            stop.set()
+        with mock.patch('user.purple.get_concentrations', get), \
+                mock.patch.object(user.purple.time, 'sleep', no_sleeping):
+            user.purple.DevicePoller(make_cfg(), stop).poll_device()
+        self.assertEqual(len(polls), 1)
+
+    def test_engine_restarts_leave_no_poller(self):
+        """Real threads, three engines over, told apart by what was running
+        before.  shutDown is called directly: the engine swallows what it
+        raises."""
+        with mock.patch('user.purple.get_concentrations', return_value=None):
+            for _ in range(3):
+                before = set(threading.enumerate())
+                service = Purple(self.make_engine(), self.CONFIG)
+                pollers = set(threading.enumerate()) - before
+                self.assertEqual(len(pollers), 1)
+                service.shutDown()
+                for t in pollers:
+                    t.join(5)
+                self.assertEqual([t.name for t in pollers if t.is_alive()], [])
+
+    def test_shutdown_with_no_sources(self):
+        """No source configured, so no poller was ever started."""
+        service = Purple(self.make_engine(), {'Purple': {}, 'StdArchive': {'archive_interval': 300}})
+        service.shutDown()
+
 class TestPurpleInit(unittest.TestCase):
     """Startup wiring: config parsing, xtype registration, poller launch.
     The engine is a mock and both the initial fetch and the poller thread

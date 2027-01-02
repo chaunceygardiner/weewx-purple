@@ -1,5 +1,13 @@
 # weewx-purple change history
 
+## 7.3.2 01/01/2027
+- The polling thread now stops when WeeWX shuts its engine down.  After an
+  error it can recover from, such as losing contact with the console, WeeWX
+  starts a new engine without restarting itself.  The old polling thread ran on
+  beside the new one, so each of these restarts added another, and each one
+  asked the sensor or proxy for its readings.  How often the extension polls is
+  unchanged.
+
 ## 7.3.1 01/01/2027
 - The all-time minimum, maximum and average of `pm2_5_aqi` and
   `pm2_5_aqi_color` (`$alltime.pm2_5_aqi.max`) now agree with those of
